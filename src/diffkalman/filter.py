@@ -47,10 +47,10 @@ from .joint_jacobian_transform import joint_jacobian_transform
 from .negative_log_likelihood import log_likelihood, gaussain_log_likelihood
 
 
-__all__ = ["DiffrentiableKalmanFilter"]
+__all__ = ["DifferentiableKalmanFilter"]
 
 
-class DiffrentiableKalmanFilter(nn.Module):
+class DifferentiableKalmanFilter(nn.Module):
     """
     Implements a differentiable Kalman Filter for linear and non-linear dynamical systems.
 
@@ -90,7 +90,7 @@ class DiffrentiableKalmanFilter(nn.Module):
     def __init__(
         self, dim_x: int, dim_z: int, f: nn.Module, h: nn.Module, mc_samples: int = 100
     ) -> None:
-        """Initializes the DiffrentiableKalmanFilter object.
+        """Initializes the DifferentiableKalmanFilter object.
 
         Args:
             dim_x (int): Dimensionality of the state space.
@@ -536,31 +536,24 @@ class DiffrentiableKalmanFilter(nn.Module):
         self, n_samples: int, mu: torch.Tensor, P: torch.Tensor
     ) -> torch.Tensor:
         """
-        Generates samples from a multivariate normal distribution parameterized
-        by a mean vector and covariance matrix.
+        Draws samples from the multivariate normal distribution N(mu, P).
 
         Args:
             n_samples (int): Number of samples to generate.
-            mu (torch.Tensor): Mean vector of the distribution with shape `(dim_x,)`.
-            P (torch.Tensor): Covariance matrix of the distribution with shape `(dim_x, dim_x)`.
+            mu (torch.Tensor): Mean, of shape `(dim_x,)` or `(n_samples, dim_x)`.
+            P (torch.Tensor): Covariance of shape `(dim_x, dim_x)`. It may be
+                              only positive semi-definite up to round-off.
 
         Returns:
-            torch.Tensor: A tensor of generated samples with shape `(n_samples, dim_x)`.
-
-        Notes:
-            - Cholesky decomposition is used to ensure numerical stability.
-            - The samples are drawn using PyTorch's distribution utilities.
+            torch.Tensor: Samples of shape `(n_samples, dim_x)`.
         """
-        # Draw samples from a multivariate normal distribution
-        X_unit_samples = (
-            torch.distributions.MultivariateNormal(
-                loc=torch.zeros(self.dim_x), covariance_matrix=torch.eye(self.dim_x)
-            )
-            .sample((n_samples,))
-            .to(device=mu.device, dtype=mu.dtype)
-        )
+        # An eigendecomposition also handles covariances that round-off has
+        # left slightly indefinite, where a Cholesky factorisation fails.
+        eigval, eigvec = torch.linalg.eigh(0.5 * (P + P.T))
+        factor = eigvec * eigval.clamp_min(0).sqrt()
+        unit = torch.randn(n_samples, self.dim_x, dtype=mu.dtype, device=mu.device)
 
-        return mu + torch.einsum("kk,jk->jk", torch.linalg.cholesky(P), X_unit_samples)
+        return mu + unit @ factor.T
 
     def monte_carlo_expected_joint_log_likekihood(
         self,
@@ -575,6 +568,8 @@ class DiffrentiableKalmanFilter(nn.Module):
         R_seq: torch.Tensor,
         f_args: tuple = (),
         h_args: tuple = (),
+        *,
+        smoothing_gain: torch.Tensor,
     ) -> torch.Tensor:
         """
         This function computes the Monte Carlo approximation of the expected joint log-likelihood 
@@ -604,8 +599,10 @@ class DiffrentiableKalmanFilter(nn.Module):
             R_seq (torch.Tensor): Observation noise covariance of shape (seq_len, dim_z, dim_z).
             f_args (tuple): Additional arguments to the state transition function.
             h_args (tuple): Additional arguments to the observation function.
+            smoothing_gain (torch.Tensor): Gains returned by the smoother, of shape
+                (seq_len, dim_x, dim_x). They give the covariance between consecutive
+                states, which the transition term needs.
 
-       
         Returns:
             torch.Tensor: The Monte Carlo approximation of the expected joint log-likelihood.
         """
@@ -618,37 +615,43 @@ class DiffrentiableKalmanFilter(nn.Module):
         )
 
         # Draw samples from the smoothed initial distribution
-        X0_samples = self.draw_samples(
+        X_prev = self.draw_samples(
             n_samples=self.mc_samples,
             mu=x0_smoothed,
             P=P0_smoothed,
         )
-        innov_x0 = X0_samples - x0
-        E_log_likelihood += vllf(innov_x0, P0).mean()
+        E_log_likelihood += vllf(X_prev - x0, P0).mean()
+
+        x_prev, P_prev = x0_smoothed, P0_smoothed
 
         # For each measurement calculate the expected log-likelihood
         for i in range(z_seq.size(0)):
-            # Calculate the measurement term
+            # Consecutive states are correlated under the posterior, so sample
+            # them jointly: first x_{i-1} (above), then x_i conditioned on it.
+            cross = smoothing_gain[i] @ P_smoothed[i]  # Cov(x_{i-1}, x_i)
+            gain = cross.T @ torch.linalg.pinv(P_prev, hermitian=True)
             Xt = self.draw_samples(
                 n_samples=self.mc_samples,
-                mu=x_smoothed[i],
-                P=P_smoothed[i],
+                mu=x_smoothed[i] + (X_prev - x_prev) @ gain.T,
+                P=P_smoothed[i] - gain @ cross,
             )
+
+            # Calculate the measurement term
             innov_z = z_seq[i] - torch.vmap(
                 lambda x: self.h(x, *(args[i] for args in h_args)),
             )(Xt)
             E_log_likelihood += vllf(innov_z, R_seq[i]).mean()
 
             # Calculate the transition term
-            Xp = self.draw_samples(
-                n_samples=self.mc_samples,
-                mu=x_smoothed[i - 1] if i > 0 else x0_smoothed,
-                P=P_smoothed[i - 1] if i > 0 else P0_smoothed,
-            )
             innov_x = Xt - torch.vmap(
                 lambda x: self.f(x, *(args[i] for args in f_args)),
-            )(Xp)
-
+            )(X_prev)
             E_log_likelihood += vllf(innov_x, Q_seq[i]).mean()
 
+            X_prev, x_prev, P_prev = Xt, x_smoothed[i], P_smoothed[i]
+
         return E_log_likelihood
+
+
+# Misspelled name used up to 0.1.1, kept so that existing code still imports.
+DiffrentiableKalmanFilter = DifferentiableKalmanFilter

@@ -1,6 +1,6 @@
 """The EM loop module that implements the EM algorithm for the Differentiable Kalman Filter."""
 
-from .filter import DiffrentiableKalmanFilter
+from .filter import DifferentiableKalmanFilter
 from .utils import SymmetricPositiveDefiniteMatrix
 import torch
 import torch.nn as nn
@@ -12,18 +12,19 @@ __all__ = [
 
 
 def em_updates(
-    dkf: DiffrentiableKalmanFilter,
+    dkf: DifferentiableKalmanFilter,
     z_seq: torch.Tensor,
     x0: torch.Tensor,
     P0: torch.Tensor,
     Q: SymmetricPositiveDefiniteMatrix,
     R: SymmetricPositiveDefiniteMatrix,
     optimizer: torch.optim.Optimizer,
-    lr_scheduler: torch.optim.lr_scheduler._LRScheduler,
+    lr_scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     num_cycles: int = 20,
     num_epochs: int = 100,
     h_args: tuple = (),
     f_args: tuple = (),
+    verbose: bool = True,
 ) -> dict:
     """A sample implementation of the EM algorithm for the Differentiable Kalman Filter.
 
@@ -34,11 +35,12 @@ def em_updates(
         Q (SymmetricPositiveDefiniteMatrix): The process noise covariance matrix module.
         R (SymmetricPositiveDefiniteMatrix): The measurement noise covariance matrix module.
         optimizer (torch.optim.Optimizer): The optimizer
-        lr_scheduler (torch.optim.lr_scheduler._LRScheduler): The learning rate scheduler
+        lr_scheduler (LRScheduler, optional): The learning rate scheduler, stepped once per epoch
         num_cycles (int): The number of cycles. Default: 20
         num_epochs (int): The number of epochs. Default: 100
         h_args (tuple): Additional arguments for the measurement model. Default: ()
         f_args (tuple): Additional arguments for the transition function. Default: ()
+        verbose (bool): Print the log likelihood at every step. Default: True
 
     Returns:
         dict: log likelihoods of the model with respect to the number of epochs and cycles
@@ -98,6 +100,7 @@ def em_updates(
                 R_seq=R().repeat(len(z_seq), 1, 1),
                 f_args=f_args,
                 h_args=h_args,
+                smoothing_gain=posterior["smoothing_gain"],
             )
 
             # Update the parameters
@@ -106,12 +109,15 @@ def em_updates(
             
 
             # Print the log likelihood
-            print(
-                f"Epoch {e + 1}/{num_epochs} Cycle {c + 1}/{num_cycles} Log Likelihood: {marginal_likelihood.item()}"
-            )
+            if verbose:
+                print(
+                    f"Epoch {e + 1}/{num_epochs} Cycle {c + 1}/{num_cycles} "
+                    f"Log Likelihood: {marginal_likelihood.item()}"
+                )
         
         # Update the learning rate
-        lr_scheduler.step()
+        if lr_scheduler is not None:
+            lr_scheduler.step()
 
     return {
         "likelihoods": likelihoods,

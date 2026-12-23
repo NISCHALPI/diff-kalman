@@ -1,4 +1,4 @@
-"""
+r"""
 Utility functions for calculating negative log likelihood of observations.
 
 This module provides functions to compute the negative log likelihood of a sequence of observations given 

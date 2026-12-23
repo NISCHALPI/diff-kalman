@@ -43,7 +43,9 @@ class SymmetricPositiveDefiniteMatrix(nn.Module):
         self.W = nn.Parameter(L, requires_grad=trainable)
 
         # Mask for the diagonal entries
-        self.diag_mask = torch.eye(M.shape[0], dtype=torch.bool)
+        self.register_buffer(
+            "diag_mask", torch.eye(M.shape[0], dtype=torch.bool), persistent=False
+        )
 
     def forward(self) -> torch.Tensor:
         """
@@ -54,7 +56,7 @@ class SymmetricPositiveDefiniteMatrix(nn.Module):
         """
         # Make the diagonal entries positive
         L = torch.tril(self.W)
-        L[self.diag_mask] = torch.abs(L[self.diag_mask])
+        L = torch.where(self.diag_mask, L.abs(), L)
 
         return L @ L.T
 
